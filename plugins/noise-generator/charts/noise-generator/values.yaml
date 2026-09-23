@@ -13,6 +13,7 @@ server:
 client:
   name: noise-http-client
   image: python:3.12-alpine
+  count: 1
   intervalMinSec: 1
   intervalMaxSec: 8
 
@@ -26,6 +27,7 @@ httpsServer:
 httpsClient:
   name: noise-https-client
   image: python:3.12-alpine
+  count: 1
   intervalMinSec: 1
   intervalMaxSec: 8
 
@@ -41,6 +43,10 @@ streamingClient:
   name: noise-streaming-client
   image: python:3.12-alpine
   helloIntervalSec: 2
+  sessionMinSec: 5
+  sessionMaxSec: 60
+  pauseMinSec: 1
+  pauseMaxSec: 10
 
 obfs4Server:
   name: noise-obfs4-server
@@ -53,10 +59,15 @@ obfs4Server:
 obfs4Client:
   name: noise-obfs4-client
   image: python:3.12-alpine
+  count: 1
   minSleepMs: 200
   maxSleepMs: 1400
   minBytes: 64
   maxBytes: 2048
+  sessionMinSec: 5
+  sessionMaxSec: 90
+  pauseMinSec: 1
+  pauseMaxSec: 15
 
 torServer:
   name: noise-tor-da
@@ -81,7 +92,7 @@ torClient:
 
 torrentServer:
   name: noise-torrent-server
-  image: python:3.11-slim
+  image: bip324-traffic-lab-torrent:2.0.11
   port: 6881
   metadataPort: 8000
   payloadBytes: 1048576
@@ -89,5 +100,7 @@ torrentServer:
 
 torrentClient:
   name: noise-torrent-client
-  image: python:3.11-slim
+  image: bip324-traffic-lab-torrent:2.0.11
   connections: 3
+  pauseMinSec: 20
+  pauseMaxSec: 60

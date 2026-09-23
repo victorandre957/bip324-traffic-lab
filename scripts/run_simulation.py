@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Run one controlled Warnet capture and preserve its validation artifacts."""
 
 import argparse
 import hashlib
@@ -81,8 +82,42 @@ class BlockLoadProfile:
             "outputs_per_transaction": self.outputs_per_transaction,
             "output_amount_btc": self.output_amount,
             "estimated_payload_bytes": estimated_vbytes,
-            "note": "Estimated transaction payload only; actual block size varies with signatures and relay timing.",
+            "note": (
+                "Estimated transaction payload only; actual block size varies "
+                "with signatures and relay timing."
+            ),
         }
+
+
+@dataclass(frozen=True)
+class ConnectionLifetimeProfile:
+    name: str
+    minimum_seconds: float
+    maximum_seconds: float
+    weight: float
+
+    def metadata(self) -> dict[str, float | str]:
+        return {
+            "name": self.name,
+            "minimum_seconds": self.minimum_seconds,
+            "maximum_seconds": self.maximum_seconds,
+            "weight": self.weight,
+        }
+
+
+@dataclass
+class ActiveConnection:
+    session_id: str
+    source: "BitcoinNode"
+    target: "BitcoinNode"
+    lifetime_profile: str
+    connection_type: str
+    requested_transport: str
+    connected_at: float
+    disconnect_at: float
+    peer_id: int | None
+    transport_protocol: str | None
+    local_address: str | None
 
 
 class CommandRunner:
@@ -197,6 +232,19 @@ class BitcoinNode:
     def add_peer(self, peer: "BitcoinNode") -> None:
         self.cli("addnode", peer.p2p_address(), "onetry", check=False)
 
+    def add_transient_connection(
+        self,
+        peer: "BitcoinNode",
+        connection_type: str,
+        use_v2_transport: bool,
+    ) -> None:
+        self.cli(
+            "addconnection",
+            peer.p2p_address(),
+            connection_type,
+            "true" if use_v2_transport else "false",
+        )
+
     def peer_info(self) -> list[dict[str, object]]:
         raw_info = self.cli("getpeerinfo", check=False)
         if not raw_info:
@@ -208,7 +256,21 @@ class BitcoinNode:
         return parsed if isinstance(parsed, list) else []
 
     def has_outbound_connection_to(self, peer: "BitcoinNode") -> bool:
-        return peer.p2p_address() in self.outbound_peer_addresses()
+        return self.outbound_connection_to(peer) is not None
+
+    def outbound_connection_to(self, peer: "BitcoinNode") -> dict[str, object] | None:
+        address = peer.p2p_address()
+        return next(
+            (
+                info
+                for info in self.peer_info()
+                if info.get("addr") == address and not info.get("inbound", False)
+            ),
+            None,
+        )
+
+    def disconnect_peer(self, peer: "BitcoinNode") -> None:
+        self.cli("disconnectnode", peer.p2p_address(), check=False)
 
     def outbound_peer_addresses(self) -> set[str]:
         return {
@@ -298,7 +360,32 @@ class BitcoinTrafficGenerator:
         "tank-0005": {"delay_ms": 180, "jitter_ms": 40, "loss_percent": 0.2},
     }
 
-    def __init__(self, namespace: str, commands: CommandRunner, seed: str, block_profile: str):
+    connection_lifetime_profiles = (
+        ConnectionLifetimeProfile("very-short", 3.0, 10.0, 0.25),
+        ConnectionLifetimeProfile("short", 15.0, 45.0, 0.35),
+        ConnectionLifetimeProfile("medium", 60.0, 180.0, 0.25),
+        ConnectionLifetimeProfile("long", 240.0, 600.0, 0.15),
+    )
+    transient_connection_types = (
+        ("outbound-full-relay", 0.60),
+        ("block-relay-only", 0.20),
+        ("addr-fetch", 0.10),
+        ("feeler", 0.10),
+    )
+    transient_transport_types = (("v2", 0.80), ("v1", 0.20))
+
+    def __init__(
+        self,
+        namespace: str,
+        commands: CommandRunner,
+        seed: str,
+        block_profile: str,
+        connection_churn: bool = False,
+        connection_events_path: Path | None = None,
+        churn_min_interval: float = 4.0,
+        churn_max_interval: float = 15.0,
+        churn_max_active: int = 3,
+    ):
         self.namespace = namespace
         self.commands = commands
         self.rng = random.Random(seed)
@@ -318,6 +405,14 @@ class BitcoinTrafficGenerator:
         self.node_addresses: dict[str, dict[str, str | int]] = {}
         self.block_output_addresses: list[str] = []
         self.network_condition_status: dict[str, dict[str, object]] = {}
+        self.connection_churn = connection_churn
+        self.connection_events_path = connection_events_path
+        self.churn_min_interval = churn_min_interval
+        self.churn_max_interval = churn_max_interval
+        self.churn_max_active = churn_max_active
+        self.active_churn_connections: dict[str, ActiveConnection] = {}
+        self.connection_event_counts: dict[str, int] = {}
+        self._next_session_number = 1
 
     @classmethod
     def profile_metadata(cls) -> dict[str, dict[str, object]]:
@@ -329,6 +424,10 @@ class BitcoinTrafficGenerator:
     @classmethod
     def block_profile_metadata(cls, name: str) -> dict[str, object]:
         return cls.block_load_profiles[name].metadata()
+
+    @classmethod
+    def connection_lifetime_metadata(cls) -> list[dict[str, float | str]]:
+        return [profile.metadata() for profile in cls.connection_lifetime_profiles]
 
     def prepare(self) -> None:
         self._wait_for_nodes()
@@ -347,10 +446,16 @@ class BitcoinTrafficGenerator:
         next_block_time = time.time()
         next_transaction_time = time.time()
         delayed_join_time = time.time() + max(0, deadline - time.time()) / 2
+        next_connection_time = time.time() + self._next_churn_interval()
         while time.time() < deadline:
             now = time.time()
+            self._disconnect_expired_connections(now)
             if not self.delayed_nodes_joined and now >= delayed_join_time:
                 self._join_delayed_nodes_safely()
+            if self.connection_churn and now >= next_connection_time:
+                self._prune_connections_closed_by_core(now)
+                self._start_churn_connection_safely(now)
+                next_connection_time = now + self._next_churn_interval()
             if now >= next_transaction_time:
                 self._send_mesh_transactions_safely()
                 next_transaction_time = now + self._next_transaction_interval()
@@ -358,6 +463,241 @@ class BitcoinTrafficGenerator:
                 self._generate_block_safely()
                 next_block_time = now + self._next_block_interval()
             time.sleep(1)
+        self._record_open_connections_at_capture_end(time.time())
+
+    def connection_churn_metadata(self) -> dict[str, object]:
+        return {
+            "enabled": self.connection_churn,
+            "new_connection_interval_seconds": (
+                f"uniform[{self.churn_min_interval}, {self.churn_max_interval}]"
+            ),
+            "maximum_simultaneous_transient_connections": self.churn_max_active,
+            "lifetime_profiles": self.connection_lifetime_metadata(),
+            "connection_types": [
+                {"name": name, "weight": weight}
+                for name, weight in self.transient_connection_types
+            ],
+            "transport_types": [
+                {"name": name, "weight": weight}
+                for name, weight in self.transient_transport_types
+            ],
+            "event_counts": dict(sorted(self.connection_event_counts.items())),
+            "event_artifact": "connection-events.jsonl" if self.connection_churn else None,
+            "note": "Connection events are validation labels and are not passive detector inputs.",
+        }
+
+    def _next_churn_interval(self) -> float:
+        return self.rng.uniform(self.churn_min_interval, self.churn_max_interval)
+
+    def _start_churn_connection_safely(self, now: float) -> None:
+        try:
+            self._start_churn_connection(now)
+        except (RuntimeError, subprocess.CalledProcessError) as exception:
+            print(f"[run] transient connection skipped: {exception}")
+
+    def _start_churn_connection(self, now: float) -> None:
+        if len(self.active_churn_connections) >= self.churn_max_active:
+            return
+        candidates = self._available_churn_pairs()
+        if not candidates:
+            return
+
+        source, target = self.rng.choice(candidates)
+        profile = self.rng.choices(
+            self.connection_lifetime_profiles,
+            weights=[item.weight for item in self.connection_lifetime_profiles],
+            k=1,
+        )[0]
+        connection_type = self._weighted_name(self.transient_connection_types)
+        requested_transport = self._weighted_name(self.transient_transport_types)
+        planned_duration = self.rng.uniform(profile.minimum_seconds, profile.maximum_seconds)
+        session_id = f"bitcoin-session-{self._next_session_number:06d}"
+        self._next_session_number += 1
+        common = {
+            "session_id": session_id,
+            "source": source.pod_name,
+            "source_ip": source.pod_ip(),
+            "source_p2p_address": source.p2p_address(),
+            "target": target.pod_name,
+            "target_ip": target.pod_ip(),
+            "target_p2p_address": target.p2p_address(),
+            "lifetime_profile": profile.name,
+            "connection_type": connection_type,
+            "requested_transport": requested_transport,
+            "planned_duration_seconds": planned_duration,
+        }
+        self._record_connection_event("connect_requested", now, **common)
+        source.add_transient_connection(
+            target,
+            connection_type,
+            use_v2_transport=requested_transport == "v2",
+        )
+
+        peer_info = self._wait_for_outbound_connection(source, target)
+        connected_at = time.time()
+        if peer_info is None:
+            source.disconnect_peer(target)
+            self._record_connection_event("connect_failed", connected_at, **common)
+            return
+
+        connection = ActiveConnection(
+            session_id=session_id,
+            source=source,
+            target=target,
+            lifetime_profile=profile.name,
+            connection_type=connection_type,
+            requested_transport=requested_transport,
+            connected_at=connected_at,
+            disconnect_at=connected_at + planned_duration,
+            peer_id=self._optional_int(peer_info.get("id")),
+            transport_protocol=self._optional_string(peer_info.get("transport_protocol_type")),
+            local_address=self._optional_string(peer_info.get("addrbind")),
+        )
+        self.active_churn_connections[session_id] = connection
+        self._record_connection_event(
+            "connected",
+            connected_at,
+            **common,
+            peer_id=connection.peer_id,
+            transport_protocol=connection.transport_protocol,
+            local_address=connection.local_address,
+            planned_disconnect_timestamp=connection.disconnect_at,
+        )
+
+    def _available_churn_pairs(self) -> list[tuple[BitcoinNode, BitcoinNode]]:
+        permanent_pairs = {
+            frozenset(edge)
+            for edge in self.initial_topology_edges + self.delayed_topology_edges
+        }
+        active_pairs = {
+            frozenset((connection.source.pod_name, connection.target.pod_name))
+            for connection in self.active_churn_connections.values()
+        }
+        outbound_by_source = {
+            source.pod_name: source.outbound_peer_addresses()
+            for source in self.active_nodes
+        }
+        pairs = []
+        for source in self.active_nodes:
+            for target in self.active_nodes:
+                pair = frozenset((source.pod_name, target.pod_name))
+                if source is target or target.pod_name == "tank-0005":
+                    continue
+                if pair in permanent_pairs or pair in active_pairs:
+                    continue
+                if target.p2p_address() in outbound_by_source[source.pod_name]:
+                    continue
+                pairs.append((source, target))
+        return pairs
+
+    @staticmethod
+    def _wait_for_outbound_connection(
+        source: BitcoinNode,
+        target: BitcoinNode,
+    ) -> dict[str, object] | None:
+        latest_peer_info = None
+        for _ in range(20):
+            peer_info = source.outbound_connection_to(target)
+            if peer_info is not None:
+                latest_peer_info = peer_info
+                if peer_info.get("transport_protocol_type") in {"v1", "v2"}:
+                    return peer_info
+            time.sleep(0.25)
+        return latest_peer_info
+
+    def _disconnect_expired_connections(self, now: float) -> None:
+        expired = [
+            connection
+            for connection in self.active_churn_connections.values()
+            if now >= connection.disconnect_at
+        ]
+        for connection in expired:
+            connection.source.disconnect_peer(connection.target)
+            event_data = self._connection_event_data(connection)
+            self._record_connection_event("disconnect_requested", now, **event_data)
+            disconnected_at = time.time()
+            for _ in range(12):
+                if not connection.source.has_outbound_connection_to(connection.target):
+                    break
+                time.sleep(0.25)
+                disconnected_at = time.time()
+            is_disconnected = not connection.source.has_outbound_connection_to(connection.target)
+            action = (
+                "disconnected"
+                if is_disconnected
+                else "disconnect_unconfirmed"
+            )
+            self._record_connection_event(action, disconnected_at, **event_data)
+            self.active_churn_connections.pop(connection.session_id, None)
+
+    def _prune_connections_closed_by_core(self, timestamp: float) -> None:
+        closed = [
+            connection
+            for connection in self.active_churn_connections.values()
+            if not connection.source.has_outbound_connection_to(connection.target)
+        ]
+        for connection in closed:
+            self._record_connection_event(
+                "disconnected_by_core",
+                timestamp,
+                **self._connection_event_data(connection),
+            )
+            self.active_churn_connections.pop(connection.session_id, None)
+
+    def _record_open_connections_at_capture_end(self, timestamp: float) -> None:
+        for connection in self.active_churn_connections.values():
+            self._record_connection_event(
+                "capture_ended_while_connected",
+                timestamp,
+                **self._connection_event_data(connection),
+            )
+
+    def _connection_event_data(self, connection: ActiveConnection) -> dict[str, object]:
+        return {
+            "session_id": connection.session_id,
+            "source": connection.source.pod_name,
+            "source_ip": connection.source.pod_ip(),
+            "source_p2p_address": connection.source.p2p_address(),
+            "target": connection.target.pod_name,
+            "target_ip": connection.target.pod_ip(),
+            "target_p2p_address": connection.target.p2p_address(),
+            "lifetime_profile": connection.lifetime_profile,
+            "connection_type": connection.connection_type,
+            "requested_transport": connection.requested_transport,
+            "connected_timestamp": connection.connected_at,
+            "planned_disconnect_timestamp": connection.disconnect_at,
+            "peer_id": connection.peer_id,
+            "transport_protocol": connection.transport_protocol,
+            "local_address": connection.local_address,
+        }
+
+    def _record_connection_event(self, action: str, timestamp: float, **details: object) -> None:
+        self.connection_event_counts[action] = self.connection_event_counts.get(action, 0) + 1
+        if self.connection_events_path is None:
+            return
+        event = {
+            "timestamp": timestamp,
+            "timestamp_utc": datetime.fromtimestamp(timestamp, UTC).isoformat(),
+            "action": action,
+            **details,
+        }
+        with self.connection_events_path.open("a", encoding="utf-8") as event_file:
+            event_file.write(json.dumps(event, sort_keys=True) + "\n")
+
+    @staticmethod
+    def _optional_int(value: object) -> int | None:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _optional_string(value: object) -> str | None:
+        return str(value) if value is not None else None
+
+    def _weighted_name(self, choices: tuple[tuple[str, float], ...]) -> str:
+        names, weights = zip(*choices)
+        return self.rng.choices(names, weights=weights, k=1)[0]
 
     def _wait_for_nodes(self) -> None:
         for node in self.nodes:
@@ -650,6 +990,10 @@ class SnifferDeployment:
 
 
 class SimulationRunner:
+    noise_profiles = {
+        "baseline": {"http_clients": 1, "https_clients": 1, "obfs4_shaped_clients": 1},
+        "background-heavy": {"http_clients": 4, "https_clients": 16, "obfs4_shaped_clients": 2},
+    }
     noise_components = (
         "bitcoin-traffic",
         "http-server",
@@ -674,17 +1018,31 @@ class SimulationRunner:
         paths: SimulationPaths,
         seed: str | None = None,
         block_profile: str = "medium",
+        connection_churn: bool = False,
+        churn_min_interval: float = 4.0,
+        churn_max_interval: float = 15.0,
+        churn_max_active: int = 3,
+        noise_profile: str = "baseline",
     ):
         self.duration_minutes = duration_minutes
         self.namespace = namespace
         self.paths = paths
         self.seed = seed or self._generate_seed()
         self.block_profile = block_profile
+        self.connection_churn = connection_churn
+        self.churn_min_interval = churn_min_interval
+        self.churn_max_interval = churn_max_interval
+        self.churn_max_active = churn_max_active
+        self.noise_profile = noise_profile
         self.run_started_at = datetime.now(UTC).isoformat()
         self.commands = CommandRunner()
         self._run_directory: Path | None = None
         self.bitcoin_node_addresses: dict[str, dict[str, str | int]] = {}
         self.bitcoin_network_conditions: dict[str, dict[str, object]] = {}
+        self.bitcoin_connection_churn: dict[str, object] = {
+            "enabled": connection_churn,
+            "event_counts": {},
+        }
 
     @property
     def run_directory(self) -> Path:
@@ -711,6 +1069,11 @@ class SimulationRunner:
                 self.commands,
                 self._derive_seed("bitcoin-traffic"),
                 self.block_profile,
+                connection_churn=self.connection_churn,
+                connection_events_path=self.run_directory / "connection-events.jsonl",
+                churn_min_interval=self.churn_min_interval,
+                churn_max_interval=self.churn_max_interval,
+                churn_max_active=self.churn_max_active,
             )
             traffic_generator.prepare()
             self.bitcoin_node_addresses = traffic_generator.node_addresses
@@ -718,6 +1081,7 @@ class SimulationRunner:
             self._start_obfs4_noise()
             self._write_metadata(status="running")
             self._run_capture_window(traffic_generator)
+            self.bitcoin_connection_churn = traffic_generator.connection_churn_metadata()
         except Exception:
             run_status = "failed"
             if self._run_directory is not None:
@@ -820,6 +1184,12 @@ class SimulationRunner:
                 "block_interval_seconds": "uniform[10.0, 24.0]",
                 "jitter_seed": self._derive_seed("bitcoin-traffic"),
             },
+            "bitcoin_connection_churn": self.bitcoin_connection_churn,
+            "noise_profile": {
+                "name": self.noise_profile,
+                **self.noise_profiles[self.noise_profile],
+                "note": "Configured background load, not a measured Internet traffic mix.",
+            },
             "bitcoin_block_load_profile": {
                 "name": self.block_profile,
                 **BitcoinTrafficGenerator.block_profile_metadata(self.block_profile),
@@ -872,6 +1242,7 @@ class SimulationRunner:
                 "bitcoin-traffic",
                 "obfs4-traffic-after-bitcoin-ready",
                 "delayed-bitcoin-nodes-at-midpoint",
+                "transient-bitcoin-connections" if self.connection_churn else "no-connection-churn",
             ],
             "tools": {
                 "warnet_binary": str(self.paths.warnet_binary),
@@ -891,6 +1262,7 @@ class SimulationRunner:
             env={
                 "BIP324_TRAFFIC_LAB_SEED": self.seed,
                 "BIP324_TRAFFIC_LAB_RUN_DIR": str(self.run_directory),
+                "BIP324_TRAFFIC_LAB_NOISE_PROFILE": self.noise_profile,
             },
         )
 
@@ -924,7 +1296,7 @@ class SimulationRunner:
             ) from exception
 
     def _start_obfs4_noise(self) -> None:
-        pod_name = self.commands.output(
+        pod_names = self.commands.output(
             "kubectl",
             "-n",
             self.namespace,
@@ -933,21 +1305,22 @@ class SimulationRunner:
             "-l",
             "app=noise-generator,role=obfs4-client",
             "-o",
-            "jsonpath={.items[0].metadata.name}",
+            "jsonpath={.items[*].metadata.name}",
         )
-        if not pod_name:
+        if not pod_names:
             raise UserFacingError("The obfs4 noise client pod was not found.")
-        self.commands.run(
-            "kubectl",
-            "-n",
-            self.namespace,
-            "exec",
-            pod_name,
-            "--",
-            "touch",
-            "/traffic-control/start",
-        )
-        print("[run] obfs4 noise traffic started after Bitcoin setup")
+        for pod_name in pod_names.split():
+            self.commands.run(
+                "kubectl",
+                "-n",
+                self.namespace,
+                "exec",
+                pod_name,
+                "--",
+                "touch",
+                "/traffic-control/start",
+            )
+        print(f"[run] started {len(pod_names.split())} obfs4-shaped clients after Bitcoin setup")
 
     def _write_network_diagnostics(self) -> None:
         diagnostics = self.commands.combined_output(
@@ -963,7 +1336,10 @@ class SimulationRunner:
 
     def _run_capture_window(self, traffic_generator: BitcoinTrafficGenerator) -> None:
         print(f"[run] simulation running for {self.duration_minutes} minutes")
-        traffic_generator.run_until(time.time() + self.duration_minutes * 60)
+        try:
+            traffic_generator.run_until(time.time() + self.duration_minutes * 60)
+        finally:
+            self.bitcoin_connection_churn = traffic_generator.connection_churn_metadata()
 
     def _collect_results(self, sniffer_pod: str) -> None:
         self._write_pod_ip_map()
@@ -988,6 +1364,28 @@ class SimulationRunner:
                 "/root/.bitcoin/regtest/debug.log",
                 self.run_directory / f"{tank_pod}-debug.log",
             )
+        self._collect_noise_logs()
+
+    def _collect_noise_logs(self) -> None:
+        pod_names = self._kubectl_output(
+            "get",
+            "pods",
+            "-l",
+            "app=noise-generator",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+            check=False,
+        )
+        for pod_name in pod_names.split():
+            output = self.commands.combined_output(
+                "kubectl",
+                "-n",
+                self.namespace,
+                "logs",
+                pod_name,
+                "--all-containers=true",
+            )
+            (self.run_directory / f"{pod_name}.log").write_text(output, encoding="utf-8")
 
     def _stop_packet_capture(self, sniffer_pod: str) -> None:
         self.commands.run(
@@ -1106,7 +1504,30 @@ def parse_args() -> argparse.Namespace:
         default="medium",
         help="Mempool load generated before each mined block.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--connection-churn",
+        action="store_true",
+        help="Create and close additional Bitcoin connections with varied lifetimes.",
+    )
+    parser.add_argument("--churn-min-interval", type=float, default=4.0)
+    parser.add_argument("--churn-max-interval", type=float, default=15.0)
+    parser.add_argument("--churn-max-active", type=int, default=3)
+    parser.add_argument(
+        "--noise-profile",
+        choices=tuple(SimulationRunner.noise_profiles),
+        default="baseline",
+        help="Configured background load; not a measured Internet traffic proportion.",
+    )
+    args = parser.parse_args()
+    if args.duration_minutes <= 0:
+        parser.error("duration_minutes must be greater than zero")
+    if args.churn_min_interval <= 0:
+        parser.error("--churn-min-interval must be greater than zero")
+    if args.churn_max_interval < args.churn_min_interval:
+        parser.error("--churn-max-interval must be greater than or equal to the minimum")
+    if args.churn_max_active <= 0:
+        parser.error("--churn-max-active must be greater than zero")
+    return args
 
 
 def main() -> None:
@@ -1117,6 +1538,11 @@ def main() -> None:
         paths=SimulationPaths.from_script_location(args.output_dir),
         seed=args.seed,
         block_profile=args.block_profile,
+        connection_churn=args.connection_churn,
+        churn_min_interval=args.churn_min_interval,
+        churn_max_interval=args.churn_max_interval,
+        churn_max_active=args.churn_max_active,
+        noise_profile=args.noise_profile,
     )
     try:
         runner.run()

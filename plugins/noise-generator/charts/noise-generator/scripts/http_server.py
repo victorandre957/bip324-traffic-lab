@@ -42,5 +42,5 @@ class NoiseRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 print(f"[http-server] listening on {PORT}", flush=True)
-server = http.server.HTTPServer(("0.0.0.0", PORT), NoiseRequestHandler)
+server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), NoiseRequestHandler)
 server.serve_forever()

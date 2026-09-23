@@ -20,6 +20,16 @@ spec:
           value: "{{ .Values.streamingServer.port }}"
         - name: HELLO_EVERY
           value: "{{ .Values.streamingClient.helloIntervalSec }}"
+        - name: SESSION_MIN_SEC
+          value: "{{ .Values.streamingClient.sessionMinSec }}"
+        - name: SESSION_MAX_SEC
+          value: "{{ .Values.streamingClient.sessionMaxSec }}"
+        - name: PAUSE_MIN_SEC
+          value: "{{ .Values.streamingClient.pauseMinSec }}"
+        - name: PAUSE_MAX_SEC
+          value: "{{ .Values.streamingClient.pauseMaxSec }}"
+        - name: SEED
+          value: "{{ .Values.simulation.seed }}:streaming-client"
       volumeMounts:
         - name: scripts
           mountPath: /scripts

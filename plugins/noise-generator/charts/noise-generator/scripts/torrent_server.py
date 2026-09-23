@@ -1,6 +1,7 @@
 import http.server
 import os
 import random
+import socket
 import socketserver
 import threading
 import time
@@ -14,6 +15,7 @@ METADATA_PORT = int(os.environ["METADATA_PORT"])
 PAYLOAD_BYTES = int(os.environ["PAYLOAD_BYTES"])
 PIECE_BYTES = int(os.environ["PIECE_BYTES"])
 SEED = os.environ["SEED"]
+TRACKER_HOST = os.environ["TRACKER_HOST"]
 DATA_DIR = Path("/data")
 PAYLOAD = DATA_DIR / "seed-payload.bin"
 TORRENT = DATA_DIR / "seed-payload.torrent"
@@ -36,11 +38,26 @@ def write_torrent():
     lt.add_files(storage, PAYLOAD.name)
     torrent = lt.create_torrent(storage, PIECE_BYTES)
     torrent.set_creator("bip324-traffic-lab-libtorrent")
+    torrent.add_tracker(f"http://{TRACKER_HOST}:{METADATA_PORT}/announce")
     lt.set_piece_hashes(torrent, str(DATA_DIR))
     TORRENT.write_bytes(lt.bencode(torrent.generate()))
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/announce"):
+            peer = socket.inet_aton(socket.gethostbyname(socket.gethostname()))
+            peer += LISTEN_PORT.to_bytes(2, "big")
+            body = b"d8:intervali30e5:peers6:" + peer + b"e"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            print("[torrent-server] tracker returned seeder", flush=True)
+            return
+        super().do_GET()
+
     def log_message(self, fmt, *args):
         return
 

@@ -1,8 +1,10 @@
+{{- range $index := until (int .Values.httpsClient.count) }}
+{{- $root := $ }}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: {{ printf "%s-%s" .Release.Name .Values.httpsClient.name }}
-  namespace: {{ .Values.namespace }}
+  name: {{ printf "%s-%s-%d" $root.Release.Name $root.Values.httpsClient.name $index }}
+  namespace: {{ $root.Values.namespace }}
   labels:
     app: noise-generator
     role: https-client
@@ -10,20 +12,20 @@ spec:
   restartPolicy: Always
   containers:
     - name: https-client
-      image: {{ .Values.httpsClient.image }}
+      image: {{ $root.Values.httpsClient.image }}
       imagePullPolicy: IfNotPresent
       command: ["python3", "/scripts/https_client.py"]
       env:
         - name: SERVER
-          value: "{{ printf "%s-%s" .Release.Name .Values.httpsServer.name }}"
+          value: "{{ printf "%s-%s" $root.Release.Name $root.Values.httpsServer.name }}"
         - name: PORT
-          value: "{{ .Values.httpsServer.port }}"
+          value: "{{ $root.Values.httpsServer.port }}"
         - name: MIN_SLEEP
-          value: "{{ .Values.httpsClient.intervalMinSec }}"
+          value: "{{ $root.Values.httpsClient.intervalMinSec }}"
         - name: MAX_SLEEP
-          value: "{{ .Values.httpsClient.intervalMaxSec }}"
+          value: "{{ $root.Values.httpsClient.intervalMaxSec }}"
         - name: SEED
-          value: "{{ .Values.simulation.seed }}:https-client"
+          value: "{{ $root.Values.simulation.seed }}:https-client:{{ $index }}"
       volumeMounts:
         - name: tls
           mountPath: /tls
@@ -40,7 +42,9 @@ spec:
   volumes:
     - name: tls
       secret:
-        secretName: {{ printf "%s-%s" .Release.Name .Values.httpsServer.name }}
+        secretName: {{ printf "%s-%s" $root.Release.Name $root.Values.httpsServer.name }}
     - name: scripts
       configMap:
-        name: {{ printf "%s-noise-scripts" .Release.Name }}
+        name: {{ printf "%s-noise-scripts" $root.Release.Name }}
+---
+{{- end }}

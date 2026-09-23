@@ -12,7 +12,7 @@ spec:
     - name: torrent-client
       image: {{ .Values.torrentClient.image }}
       imagePullPolicy: IfNotPresent
-      command: ["/bin/sh", "/scripts/run_torrent_client.sh"]
+      command: ["python3", "/scripts/torrent_client.py"]
       env:
         - name: SERVER
           value: "{{ printf "%s-%s" .Release.Name .Values.torrentServer.name }}"
@@ -22,6 +22,12 @@ spec:
           value: "{{ .Values.torrentServer.metadataPort }}"
         - name: CONNECTIONS
           value: "{{ .Values.torrentClient.connections }}"
+        - name: PAUSE_MIN_SEC
+          value: "{{ .Values.torrentClient.pauseMinSec }}"
+        - name: PAUSE_MAX_SEC
+          value: "{{ .Values.torrentClient.pauseMaxSec }}"
+        - name: SEED
+          value: "{{ .Values.simulation.seed }}:torrent-client"
       volumeMounts:
         - name: downloads
           mountPath: /downloads

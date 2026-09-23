@@ -28,13 +28,17 @@ class TorSocksClient:
             time.sleep(self.rng.uniform(MIN_SLEEP, MAX_SLEEP))
 
     def fetch_once(self):
+        target_ip = socket.gethostbyname(TARGET_HOST)
         with socket.create_connection((SOCKS_HOST, SOCKS_PORT), timeout=10) as sock:
             sock.settimeout(10)
             sock.sendall(b"\x05\x01\x00")
             if sock.recv(2) != b"\x05\x00":
                 raise RuntimeError("SOCKS authentication negotiation failed")
-            host = TARGET_HOST.encode("idna")
-            request = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + TARGET_PORT.to_bytes(2, "big")
+            request = (
+                b"\x05\x01\x00\x01"
+                + socket.inet_aton(target_ip)
+                + TARGET_PORT.to_bytes(2, "big")
+            )
             sock.sendall(request)
             response = sock.recv(10)
             if len(response) < 2 or response[1] != 0:

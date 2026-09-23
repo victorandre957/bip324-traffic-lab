@@ -1,8 +1,10 @@
+{{- range $index := until (int .Values.obfs4Client.count) }}
+{{- $root := $ }}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: {{ printf "%s-%s" .Release.Name .Values.obfs4Client.name }}
-  namespace: {{ .Values.namespace }}
+  name: {{ printf "%s-%s-%d" $root.Release.Name $root.Values.obfs4Client.name $index }}
+  namespace: {{ $root.Values.namespace }}
   labels:
     app: noise-generator
     role: obfs4-client
@@ -10,7 +12,7 @@ spec:
   restartPolicy: Always
   containers:
     - name: obfs4-client
-      image: {{ .Values.obfs4Client.image }}
+      image: {{ $root.Values.obfs4Client.image }}
       imagePullPolicy: IfNotPresent
       command:
         - "/bin/sh"
@@ -18,19 +20,27 @@ spec:
         - "while [ ! -f /traffic-control/start ]; do sleep 0.2; done; exec python3 /scripts/obfs4_noise_client.py"
       env:
         - name: SERVER
-          value: "{{ printf "%s-%s" .Release.Name .Values.obfs4Server.name }}"
+          value: "{{ printf "%s-%s" $root.Release.Name $root.Values.obfs4Server.name }}"
         - name: PORT
-          value: "{{ .Values.obfs4Server.port }}"
+          value: "{{ $root.Values.obfs4Server.port }}"
         - name: MIN_SLEEP_MS
-          value: "{{ .Values.obfs4Client.minSleepMs }}"
+          value: "{{ $root.Values.obfs4Client.minSleepMs }}"
         - name: MAX_SLEEP_MS
-          value: "{{ .Values.obfs4Client.maxSleepMs }}"
+          value: "{{ $root.Values.obfs4Client.maxSleepMs }}"
         - name: MIN_BYTES
-          value: "{{ .Values.obfs4Client.minBytes }}"
+          value: "{{ $root.Values.obfs4Client.minBytes }}"
         - name: MAX_BYTES
-          value: "{{ .Values.obfs4Client.maxBytes }}"
+          value: "{{ $root.Values.obfs4Client.maxBytes }}"
+        - name: SESSION_MIN_SEC
+          value: "{{ $root.Values.obfs4Client.sessionMinSec }}"
+        - name: SESSION_MAX_SEC
+          value: "{{ $root.Values.obfs4Client.sessionMaxSec }}"
+        - name: PAUSE_MIN_SEC
+          value: "{{ $root.Values.obfs4Client.pauseMinSec }}"
+        - name: PAUSE_MAX_SEC
+          value: "{{ $root.Values.obfs4Client.pauseMaxSec }}"
         - name: SEED
-          value: "{{ .Values.simulation.seed }}:obfs4-client"
+          value: "{{ $root.Values.simulation.seed }}:obfs4-client:{{ $index }}"
       volumeMounts:
         - name: scripts
           mountPath: /scripts
@@ -46,6 +56,8 @@ spec:
   volumes:
     - name: scripts
       configMap:
-        name: {{ printf "%s-noise-scripts" .Release.Name }}
+        name: {{ printf "%s-noise-scripts" $root.Release.Name }}
     - name: traffic-control
       emptyDir: {}
+---
+{{- end }}

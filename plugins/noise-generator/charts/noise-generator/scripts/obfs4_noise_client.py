@@ -10,6 +10,10 @@ MIN_SLEEP_MS = int(os.environ["MIN_SLEEP_MS"])
 MAX_SLEEP_MS = int(os.environ["MAX_SLEEP_MS"])
 MIN_BYTES = int(os.environ["MIN_BYTES"])
 MAX_BYTES = int(os.environ["MAX_BYTES"])
+SESSION_MIN_SEC = float(os.environ["SESSION_MIN_SEC"])
+SESSION_MAX_SEC = float(os.environ["SESSION_MAX_SEC"])
+PAUSE_MIN_SEC = float(os.environ["PAUSE_MIN_SEC"])
+PAUSE_MAX_SEC = float(os.environ["PAUSE_MAX_SEC"])
 SEED = os.environ["SEED"]
 
 
@@ -25,8 +29,15 @@ class Obfs4NoiseClient:
             except OSError as exception:
                 print(f"[obfs4-noise-client] retrying after error: {exception}", flush=True)
                 time.sleep(2)
+            else:
+                pause = self.rng.uniform(PAUSE_MIN_SEC, PAUSE_MAX_SEC)
+                print(f"[obfs4-noise-client] session closed; pause={pause:.2f}s", flush=True)
+                time.sleep(pause)
 
     def run_session(self):
+        duration = self.rng.uniform(SESSION_MIN_SEC, SESSION_MAX_SEC)
+        deadline = time.time() + duration
+        print(f"[obfs4-noise-client] session opened; duration={duration:.2f}s", flush=True)
         with socket.create_connection((SERVER, PORT), timeout=5) as conn:
             conn.settimeout(2.0)
             conn.sendall(self.random_payload(64, 1536))
@@ -34,7 +45,7 @@ class Obfs4NoiseClient:
                 conn.recv(4096)
             except socket.timeout:
                 pass
-            while True:
+            while time.time() < deadline:
                 conn.sendall(self.random_payload(MIN_BYTES, MAX_BYTES))
                 try:
                     conn.recv(4096)

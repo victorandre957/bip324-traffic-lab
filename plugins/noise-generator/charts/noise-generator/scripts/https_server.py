@@ -46,7 +46,7 @@ context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.minimum_version = ssl.TLSVersion.TLSv1_3
 context.maximum_version = ssl.TLSVersion.TLSv1_3
 context.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
-server = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
+server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
 server.socket = context.wrap_socket(server.socket, server_side=True)
 print(f"[https-server] listening on {PORT} with TLS 1.3", flush=True)
 server.serve_forever()

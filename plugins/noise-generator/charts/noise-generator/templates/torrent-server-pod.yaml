@@ -19,7 +19,7 @@ spec:
         - name: torrent-meta
           containerPort: {{ .Values.torrentServer.metadataPort }}
           protocol: TCP
-      command: ["/bin/sh", "/scripts/run_torrent_server.sh"]
+      command: ["python3", "/scripts/torrent_server.py"]
       env:
         - name: LISTEN_PORT
           value: "{{ .Values.torrentServer.port }}"
@@ -31,6 +31,8 @@ spec:
           value: "{{ int .Values.torrentServer.pieceBytes }}"
         - name: SEED
           value: "{{ .Values.simulation.seed }}:torrent-seeder"
+        - name: TRACKER_HOST
+          value: "{{ printf "%s-%s" .Release.Name .Values.torrentServer.name }}"
       volumeMounts:
         - name: data
           mountPath: /data
