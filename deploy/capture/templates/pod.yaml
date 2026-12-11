@@ -1,0 +1,121 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ printf "%s-%s" .Release.Name .Values.sniffer.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: isp-sniffer
+    role: observer
+    capture-release: {{ .Release.Name }}
+spec:
+  hostNetwork: true
+  hostPID: true
+  restartPolicy: Never
+  {{- if .Values.sniffer.nodeName }}
+  nodeName: {{ .Values.sniffer.nodeName | quote }}
+  {{- end }}
+  containers:
+    - name: isp-sniffer
+      image: {{ .Values.sniffer.image }}
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+        capabilities:
+          add:
+            - NET_ADMIN
+            - NET_RAW
+
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -eu
+          mkdir -p {{ .Values.sniffer.captureDir }}
+          FILTER="{{ .Values.sniffer.filter }}"
+          PCAP_FILE="{{ .Values.sniffer.captureDir }}/isp-capture.pcap"
+          STATS_FILE="{{ .Values.sniffer.captureDir }}/tcpdump-stats.log"
+          ENV_FILE="{{ .Values.sniffer.captureDir }}/capture-environment.txt"
+
+          {
+            date -Ins 2>&1 || date 2>&1 || true
+            uname -a 2>&1 || true
+            tcpdump --version 2>&1 || true
+            ip -details link show 2>&1 || true
+            for IFACE_PATH in /sys/class/net/*; do
+              IFACE="${IFACE_PATH##*/}"
+              echo "[offloads] ${IFACE}"
+              ethtool -k "${IFACE}" 2>&1 || true
+            done
+          } > "${ENV_FILE}"
+
+          {{- if .Values.sniffer.disableOffloads }}
+          for IFACE_PATH in /sys/class/net/*; do
+            IFACE="${IFACE_PATH##*/}"
+            [ "${IFACE}" = lo ] && continue
+            ethtool -K "${IFACE}" gro off lro off gso off tso off 2>> "${ENV_FILE}" || true
+            echo "[offloads-after] ${IFACE}" >> "${ENV_FILE}"
+            ethtool -k "${IFACE}" >> "${ENV_FILE}" 2>&1 || true
+          done
+          # The sender-side veth lives inside each pod namespace. Disabling only
+          # host-side interfaces still exposes GSO super-packets on the bridge.
+          TARGET_POD_IPS={{ .Values.sniffer.podIPs | default "" | quote }}
+          test -n "${TARGET_POD_IPS}"
+          declare -A SEEN_NETNS=()
+          FOUND_IPS=" "
+          for NETNS_PATH in /proc/[0-9]*/ns/net; do
+            NETNS_ID=$(readlink "${NETNS_PATH}" 2>/dev/null) || continue
+            [[ -n "${SEEN_NETNS[$NETNS_ID]:-}" ]] && continue
+            SEEN_NETNS[$NETNS_ID]=1
+            POD_PID=${NETNS_PATH#/proc/}
+            POD_PID=${POD_PID%%/*}
+            POD_IP=$(nsenter -t "${POD_PID}" -n ip -o -4 addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1) || continue
+            [[ -n "${POD_IP}" && " ${TARGET_POD_IPS} " == *" ${POD_IP} "* ]] || continue
+            echo "[pod-offloads] ${POD_IP} netns=${NETNS_ID}" >> "${ENV_FILE}"
+            nsenter -t "${POD_PID}" -n ethtool -K eth0 gro off lro off gso off tso off >> "${ENV_FILE}" 2>&1
+            nsenter -t "${POD_PID}" -n ethtool -k eth0 >> "${ENV_FILE}" 2>&1
+            FOUND_IPS="${FOUND_IPS}${POD_IP} "
+          done
+          for POD_IP in ${TARGET_POD_IPS}; do
+            if [[ "${FOUND_IPS}" != *" ${POD_IP} "* ]]; then
+              echo "[isp-sniffer] could not configure offloads for pod ${POD_IP}" >&2
+              exit 1
+            fi
+          done
+          {{- end }}
+
+          echo "[isp-sniffer] pcap ${PCAP_FILE}"
+          tcpdump -i {{ .Values.sniffer.interface }} -n -U \
+            --time-stamp-precision=nano \
+            -B {{ .Values.sniffer.bufferSizeKiB }} \
+            -s {{ .Values.sniffer.snaplen }} \
+            -w "${PCAP_FILE}" \
+            ${FILTER:+$FILTER} 2> "${STATS_FILE}" &
+          TCPDUMP_PID=$!
+          trap 'kill -INT "${TCPDUMP_PID}" 2>/dev/null || true' TERM INT
+          for ATTEMPT in $(seq 1 50); do
+            kill -0 "${TCPDUMP_PID}" || exit 1
+            if grep -q 'listening on' "${STATS_FILE}"; then
+              echo "[isp-sniffer] capture-ready"
+              break
+            fi
+            sleep 0.1
+          done
+          grep -q 'listening on' "${STATS_FILE}"
+          wait "${TCPDUMP_PID}"
+          touch "{{ .Values.sniffer.captureDir }}/capture-complete"
+          sleep infinity
+
+      volumeMounts:
+        - name: captures
+          mountPath: {{ .Values.sniffer.captureDir }}
+
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "128Mi"
+        limits:
+          cpu: "500m"
+          memory: "512Mi"
+
+  volumes:
+    - name: captures
+      emptyDir: {}

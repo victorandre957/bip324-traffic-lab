@@ -1,0 +1,16 @@
+namespace: default
+
+sniffer:
+  name: isp-sniffer
+  nodeName: ""
+  image: nicolaka/netshoot:latest
+  filter: ""
+  # Minikube's data-plane bridge gives one observation per packet. Capturing on
+  # "any" duplicates Kubernetes Service/NAT legs and creates artificial fan-out.
+  interface: bridge
+  snaplen: 256
+  bufferSizeKiB: 4096
+  podIPs: ""
+  disableOffloads: true
+  offloadInterfaces: []
+  captureDir: /captures

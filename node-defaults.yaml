@@ -6,11 +6,10 @@ metricsExport: false
 image:
   repository: bip324-traffic-lab-bitcoin
   pullPolicy: IfNotPresent
-  tag: "28.1.0-decoy"
+  tag: "31.99.0-baseline"
 
 defaultConfig: |
   v2transport=1
-  v2transportdecoypackets=100
   debug=net
   debug=mempool
   logips=1

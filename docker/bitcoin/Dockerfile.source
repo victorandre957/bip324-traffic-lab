@@ -1,0 +1,26 @@
+FROM ubuntu:24.04 AS builder
+ARG BUILD_JOBS=4
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake pkg-config python3 libboost-dev libsqlite3-dev libevent-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+ADD source.tar /src/
+RUN cmake -B /build -DCMAKE_BUILD_TYPE=Release -DENABLE_IPC=OFF \
+      -DBUILD_GUI=OFF -DBUILD_TESTS=OFF -DBUILD_BENCH=OFF -DENABLE_WALLET=ON \
+    && cmake --build /build --target bitcoind bitcoin-cli -j "${BUILD_JOBS}"
+
+FROM ubuntu:24.04
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    bash ca-certificates iproute2 procps libsqlite3-0 libevent-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/bin/bitcoind /usr/local/bin/bitcoind
+COPY --from=builder /build/bin/bitcoin-cli /usr/local/bin/bitcoin-cli
+COPY build-manifest.json /usr/local/share/bip324-build.json
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh && ln -s /usr/local/bin/bitcoind /usr/bin/bitcoind \
+    && ln -s /usr/local/bin/bitcoin-cli /usr/bin/bitcoin-cli
+ENV BITCOIN_DATA=/root/.bitcoin
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["bitcoind"]
