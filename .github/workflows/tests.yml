@@ -12,5 +12,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install test dependencies and package
+        # Tests stub Warnet's process adapter and use local fixtures.
+        # The full Warnet/Kubernetes runtime is unnecessary for this suite.
+        run: |
+          python -m pip install "click==8.1.7" "PyYAML>=6.0.2,<7"
+          python -m pip install --no-deps -e .
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.3.0
       - run: python -m unittest discover -s tests -v
-      - run: python -m py_compile scripts/*.py plugins/noise-generator/charts/noise-generator/scripts/*.py
+      - name: Compile Python sources
+        run: python -m compileall -q src scripts deploy tests
