@@ -1,199 +1,101 @@
 # BIP324 Traffic Lab
 
-Warnet lab for generating controlled Bitcoin P2P v2/BIP324 packet captures.
+Generate **mixed network PCAPs and ground truth** for controlled BIP324 research.
+The lab runs Bitcoin Core on regtest, HTTP/TLS, private Tor, libtorrent, synthetic
+UDP and obfs4-shaped TCP. Warnet/Kubernetes deploy the nodes; Python drives Core
+RPC; a bridge sniffer records all supported traffic without filtering Bitcoin ports.
 
-This project creates PCAPs, Bitcoin Core logs, IP maps, and reproducibility
-metadata. It does not analyze captures. Analysis remains a separate step in
-`bip324-traffic-analysis`.
+This repository does not prepare ML features or train classifiers. Those stages
+belong to `bip324-traffic-ml`; `bip324-traffic-analysis` preserves the old heuristics.
 
-See [Capture methodology](docs/capture-methodology.md) for the experiment
-boundary, traffic roles, labeling artifacts, and known limitations.
+## Start here
 
-## Scenario
-
-The default scenario contains:
-
-- five Bitcoin regtest nodes using P2P v2;
-- sparse connections, delayed joins, and different traffic roles;
-- configurable transaction and block load;
-- deterministic delay, jitter, and optional packet loss;
-- HTTP, HTTPS, Tor, obfs4-shaped, BitTorrent, and UDP noise;
-- one passive bridge-interface sniffer.
-
-Node profiles and noise settings are stored in `metadata.json`. They are lab
-inputs and must not be used by passive detection.
-
-## Requirements
-
-- Python 3.11 or newer;
-- `kubectl` and `helm`;
-- a running Kubernetes cluster, such as Minikube;
-- Warnet cloned as `../warnet`;
-- Bitcoin Core available in `../bitcoin`.
-
-Expected layout:
-
-```text
-folder/
-  bitcoin/
-  bip324-traffic-lab/
-  warnet/
-```
-
-## Setup
-
-From `folder/`:
+Use the existing `fellowship/.venv`; all commands below start in `fellowship`.
+Docker, kubectl, Helm, Minikube and the baseline Bitcoin/torrent images must already
+be available. Image builds and cluster setup are in the [runbook](docs/runbook-pt.md).
 
 ```bash
-python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e warnet
-warnet setup
+python -m pip install -e ./bip324-traffic-lab
+
+python bip324-traffic-lab/scripts/run_training_captures.py 10 \
+  --duration 30 --seed-prefix ml-varied-delay-v2 \
+  --noise-profile background-heavy --block-profile mixed \
+  --timing-profile spaced --node-start-profile mixed \
+  --steady-state-coverage --network-profile shared-delay-v1 \
+  --activity-profile varied-v1 \
+  --bitcoin-image bip324-traffic-lab-bitcoin:31.99.0-baseline \
+  --p2p-port-mode fixed --dataset-purpose training \
+  --max-wall-minutes 60 \
+  --output-dir bip324-traffic-lab/results-training-varied-delay-v2
 ```
 
-Build and load the Bitcoin image:
+This is an example **new campaign**. Repeat the exact command to resume existing
+positions; accepted runs are skipped and random seeds are reused. Keep an existing
+campaign's old prefix/output/settings when resuming it. Set `--max-wall-minutes 0`
+to run all positions sequentially; individual measurements still last 30 minutes.
+The session budget also covers setup/cleanup. A source-layout change needs new
+provenance for pending captures; already accepted runs and their artifacts stay intact.
 
-```bash
-bip324-traffic-lab/scripts/build_bitcoin_image.sh
-minikube image load bip324-traffic-lab-bitcoin:28.1.0-decoy
-```
+`spaced` mines at 120–180 second intervals. `mixed` starts preloaded and cold nodes;
+`varied-v1` overlaps independently varying transaction/load streams. Shared delays
+apply the same parameter distribution to Bitcoin and background pods. Neither the
+traffic mixture nor its delay distribution is a calibrated replica of mainnet.
+Training and test captures use the **same generation rules**; split complete runs
+in ML afterwards. `training` permits fitting; it does not mean use every run to fit.
 
-Build and load the image used by the BitTorrent noise pair. Building it before
-capture prevents dependency downloads from contaminating the PCAP:
-
-```bash
-bip324-traffic-lab/scripts/build_noise_image.sh
-minikube image load bip324-traffic-lab-torrent:2.0.11
-```
-
-For Kind, replace the last command with:
-
-```bash
-kind load docker-image bip324-traffic-lab-bitcoin:28.1.0-decoy
-```
-
-## Run
-
-Example 15-minute run with a fixed seed and larger blocks:
-
-```bash
-bip324-traffic-lab/scripts/run_simulation.sh 15 \
-  --block-profile mainnet-like \
-  --seed mainnet-like-01
-```
-
-Shorter default run:
-
-```bash
-python bip324-traffic-lab/scripts/run_simulation.py 10
-```
-
-Enable short, medium, and long-lived Bitcoin connection sessions when collecting
-data for supervised models:
-
-```bash
-python bip324-traffic-lab/scripts/run_simulation.py 30 \
-  --connection-churn \
-  --block-profile mainnet-like \
-  --seed ml-training-001
-```
-
-Transient sessions vary the Core connection role (`outbound-full-relay`,
-`block-relay-only`, `addr-fetch`, and `feeler`) and include both v2 and v1
-transport. Persistent topology edges remain v2 so block and transaction traffic
-can continue while transient peers come and go.
-
-Collect at least three independent runs so an entire run can be held out during
-evaluation:
-
-```bash
-python bip324-traffic-lab/scripts/run_training_captures.py 5 --duration 30
-```
-
-The batch command uses a different seed for every capture and rotates through
-the three block profiles by default. Each run remains a separate artifact and
-can therefore be held out during model evaluation.
-
-For the planned 20-run experiment:
-
-```bash
-python bip324-traffic-lab/scripts/run_training_captures.py 20 \
-  --duration 30 \
-  --seed-prefix ml-clean \
-  --noise-profile background-heavy \
-  --block-profile mixed
-```
-
-This takes at least ten hours because runs are deliberately collected one at a
-time. Sequential collection avoids overlapping clusters and mixed labels.
-If a run fails, the batch reports the failed seed. Resume from that suffix with
-`--start-index`; completed run directories are left untouched.
-
-Training captures use `--noise-profile background-heavy` by default: sixteen HTTPS,
-four HTTP, and two obfs4-shaped clients, plus the existing Tor, torrent, and UDP
-generators. A single run can also use this profile:
-
-```bash
-python bip324-traffic-lab/scripts/run_simulation.py 30 \
-  --connection-churn --noise-profile background-heavy --seed pilot-001
-```
-
-`--noise-profile baseline` keeps one client per HTTP, HTTPS, and obfs4-shaped
-generator. The profile is recorded in `metadata.json`. These client counts
-increase background traffic but do not enforce a percentage of bytes or flows;
-check the observed protocol mix in the PCAP before collecting a full batch.
-The synthetic mix is not a measured Internet traffic distribution.
-
-Available block profiles:
-
-| Profile | Intended use |
-| --- | --- |
-| `small` | quick checks |
-| `medium` | default workload |
-| `mainnet-like` | larger synthetic blocks |
-
-These are workload targets, not guarantees about final serialized block size.
-
-## Output
-
-Each run creates:
+## Where the code is
 
 ```text
-bip324-traffic-lab/results/run-YYYYMMDDHHMMSS/
-  isp-capture.pcap
-  tank-0001-debug.log
-  ...
-  tank-0005-debug.log
-  ip-map.txt
-  metadata.json
-  connection-events.jsonl
-  tcpdump-stats.log
-  capture-environment.txt
-  noise-generator-*.log
+src/bip324_traffic_lab/  Python implementation
+  campaign.py          resumable batches, random seeds, wall-time budget
+  simulation.py        preflight -> deployment -> capture -> validation -> cleanup
+  workload.py          Bitcoin setup, payments, mining and peer churn
+  node.py              Bitcoin Core RPC and wallet operations
+  preloaded_chain.py   chain bootstrap and historical block coverage
+  variable_activity.py independent arrival clocks
+  network.py           common seeded delay/jitter policy
+  capture.py           sniffer deployment/readiness
+  capture_quality.py   PCAP and application quality checks
+  config.py/process.py/errors.py/provenance.py
+
+deploy/noise/          background Helm chart: scripts/, templates/, values.yaml
+deploy/capture/        sniffer Helm chart
+deploy/hooks/          small Warnet deployment adapters
+scripts/               stable command wrappers and image-build helpers
+network.yaml           base Bitcoin configuration / Warnet hook reference
+node-defaults.yaml     common Bitcoin node settings
+docker/                Bitcoin and torrent image definitions
 ```
 
-`connection-events.jsonl` contains the requested and observed lifecycle of each
-transient Bitcoin connection. It is intended for labeling and validation, not
-as a passive model feature. Noise logs provide an audit trail but do not need
-protocol-specific labels for binary Bitcoin traffic experiments.
+Only each generated run's **deployment snapshot** uses Warnet's nested `plugins/`
+layout. Source charts are edited directly in `deploy/noise` and `deploy/capture`.
+The snapshots and source hashes make previous captures auditable; do not edit them
+as the source of the next run. The old script commands remain compatibility wrappers.
+Installed equivalents: `bip324-traffic-lab-batch` and `bip324-traffic-lab` (one run).
 
-The obfs4 client starts after the initial Bitcoin setup so its connection should
-fall inside the useful validation interval. The runner records the actual
-startup order in `metadata.json`.
+## What matters in the output
 
-## Reproducibility
+- `isp-capture.pcap`: observations; `tcpdump-stats.log`: capture/drop statistics.
+- `metadata.json`, `source-sha256.json`: seed, settings, software and shaping evidence.
+- Core logs and connection/transaction/block events: training/evaluation ground truth.
+- `capture-quality.json`: whether collection was accepted, with reasons.
 
-`--seed` fixes generated payloads and configured pseudo-random choices. Exact
-PCAP bytes can still differ because Kubernetes scheduling and packet timing are
-not fully deterministic.
+Do not delete these automatically after preparation; keep them until you choose
+an explicit retention policy. Existing `results*/` folders require no migration.
+The ML preparer consumes accepted run directories directly.
 
-## Tests
+## Documentation and checks
 
-The unit tests do not require a running cluster:
+- [Architecture and ownership](docs/architecture.md): runtime, charts, adapters, data flow.
+- [Operation / troubleshooting](docs/runbook-pt.md): cluster, images, locks, interrupted runs.
+- [Shared delay profile](docs/shared-network-profile.md): parameters and limitations.
+- [Variable activity](docs/variable-activity.md): asynchronous workload, coverage and limits.
+- [Capture methodology](docs/capture-methodology.md): what is observed and validated.
+- [Layout migration](docs/reorganization.md): compatibility and review before replacing main.
+- `docs/history/`: frozen campaign recipes, not the current workflow.
 
-```bash
-python -m unittest discover -s tests -v
-python -m py_compile scripts/*.py plugins/noise-generator/charts/noise-generator/scripts/*.py
-helm lint plugins/noise-generator/charts/noise-generator
-```
+From `bip324-traffic-lab`, run `../.venv/bin/python -m unittest discover -s tests`.
+Default tests use disposable fixtures, mock RPC and local HTTP/TLS; no Kubernetes
+scenario or Docker integration is started. Explicit Core/Docker integration tests
+live in `tests/integration/`; see the architecture guide. Long captures remain manual.

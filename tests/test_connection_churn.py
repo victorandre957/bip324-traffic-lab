@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,7 @@ class ConnectionChurnTest(unittest.TestCase):
             sum(weight for _, weight in BitcoinTrafficGenerator.transient_transport_types),
             1.0,
         )
+        self.assertEqual(BitcoinTrafficGenerator.transient_transport_types, (("v2", 1.0),))
 
     def test_available_pairs_exclude_backbone_and_non_listening_target(self) -> None:
         generator = self.make_generator()
@@ -57,6 +59,52 @@ class ConnectionChurnTest(unittest.TestCase):
         self.assertNotIn(("tank-0002", "tank-0001"), pairs)
         self.assertFalse(any(target == "tank-0005" for _, target in pairs))
         self.assertIn(("tank-0001", "tank-0003"), pairs)
+
+    def test_coverage_profile_defers_catch_up_until_capture(self) -> None:
+        generator = BitcoinTrafficGenerator(
+            "default", CommandRunner(), "fixed-seed", "small", coverage_profile=True
+        )
+        for name in (
+            "_wait_for_nodes", "_cache_node_addresses", "_connect_edges",
+            "_collect_network_condition_status", "_wait_for_height", "_fund_nodes",
+            "_wait_until_nodes_have_balance", "_prepare_block_output_addresses",
+        ):
+            setattr(generator, name, Mock())
+        for node in generator.nodes:
+            node.create_wallet = Mock()
+        generator.miner.generate_blocks = Mock()
+        generator._join_delayed_nodes = Mock()
+
+        generator.prepare()
+
+        generator._join_delayed_nodes.assert_not_called()
+
+    def test_one_wallet_funding_failure_does_not_abort_capture(self) -> None:
+        generator = self.make_generator()
+        generator.block_output_addresses = ["address-1", "address-2"]
+        generator.miner.send_many = Mock(side_effect=[
+            subprocess.CalledProcessError(6, ["bitcoin-cli", "sendmany"],
+                                          stderr="error code: -6\nInsufficient funds"),
+            "txid",
+        ])
+
+        generator._generate_load_transaction()
+        self.assertEqual(generator.load_transaction_failures, 1)
+        self.assertEqual(generator.consecutive_load_transaction_failures, 1)
+        generator._generate_load_transaction()
+        self.assertEqual(generator.consecutive_load_transaction_failures, 0)
+
+    def test_repeated_wallet_funding_failures_abort_with_rpc_error(self) -> None:
+        generator = self.make_generator()
+        generator.block_output_addresses = ["address-1"]
+        generator.miner.send_many = Mock(side_effect=subprocess.CalledProcessError(
+            6, ["bitcoin-cli", "sendmany"], stderr="Insufficient funds"
+        ))
+
+        for _ in range(23):
+            generator._generate_load_transaction()
+        with self.assertRaisesRegex(RuntimeError, "Insufficient funds"):
+            generator._generate_load_transaction()
 
     def test_connection_events_are_json_lines(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
